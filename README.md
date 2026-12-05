@@ -1,5 +1,7 @@
 # @purpleume/server
 
+> **HS256 tokens are no longer accepted (since 2026-12-05).** Do not use `algorithm: 'HS256'`; the default, EdDSA, works. The next release removes the option.
+
 Server SDK for [purpleUMe](https://purpleume.com), real-time video with built-in video moderation.
 
 It does three things, none of which touch media:
@@ -339,8 +341,9 @@ the server does). `name` and `metadata` must be well-formed Unicode: a string wi
 surrogate is rejected rather than signed differently.
 
 `new AccessToken({ apiSecret, algorithm: 'HS256' })` (or the `{ algorithm: 'HS256' }` argument of
-`createToken` / `signClaims`) signs the legacy HS256 format (HMAC-SHA256 with `verifyKey`). The
-platform accepts it only during a transition period; use the default.
+`createToken` / `signClaims`) signs the legacy HS256 format (HMAC-SHA256 with `verifyKey`). **The
+platform no longer accepts it (since 2026-12-05): such tokens are refused when joining a room.**
+Use the default.
 
 ## Development
 
