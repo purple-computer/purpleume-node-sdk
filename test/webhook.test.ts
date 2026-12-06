@@ -130,7 +130,10 @@ describe('verifyWebhook', () => {
     // No `now`: a 2025 timestamp is stale today, a fresh one is not.
     expect(failure(() => verifyWebhook(body, good, SECRET))).toBe('expired');
     expect(failure(() => verifyWebhook(body, signWebhook(body, SECRET, new Date()), SECRET))).toBe('no error');
-    expect(() => verifyWebhook(body, good, SECRET, { toleranceSeconds: 0 })).toThrow(ValidationError);
+    // 0 or less means the default of 300 seconds (like the server, Go and Python).
+    expect(failure(() => verifyWebhook(body, good, SECRET, { now: T + 300, toleranceSeconds: 0 }))).toBe('no error');
+    expect(failure(() => verifyWebhook(body, good, SECRET, { now: T + 301, toleranceSeconds: -5 }))).toBe('expired');
+    expect(() => verifyWebhook(body, good, SECRET, { toleranceSeconds: Number.NaN })).toThrow(ValidationError);
   });
 
   it('checks the signature before the timestamp', () => {

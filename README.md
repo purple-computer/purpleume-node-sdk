@@ -1,7 +1,5 @@
 # @purpleume/server
 
-> **HS256 tokens are no longer accepted (since 2026-12-05).** Do not use `algorithm: 'HS256'`; the default, EdDSA, works. The next release removes the option.
-
 Server SDK for [purpleUMe](https://purpleume.com), real-time video with built-in video moderation.
 
 It does three things, none of which touch media:
@@ -22,7 +20,7 @@ mobile app; those use the client SDKs with a token minted here.
 npm install @purpleume/server
 ```
 
-Preview release (`0.1.0-beta.0`) during beta testing: the API can still change between preview versions.
+Preview release (`0.1.0-beta.1`) during beta testing: the API can still change between preview versions.
 The first published version already supports the region `global` (the default for locally signed tokens).
 
 ```ts
@@ -60,8 +58,10 @@ Options:
 | `room`, `identity` | Required |
 | `region` | Normally left out: the default `'global'` lets purpleUMe place the room, and the client connects to `wss://global.rtc.purpleume.com/rtc`. A locally signed token never falls back to the project's default region. `client.regions.list()` lists the regions |
 | `ttl` | Lifetime in seconds. Expiry does not disconnect a participant who already joined |
-| `grants` | `{ publish?, subscribe?, sources? }`. Everything omitted is allowed. `sources: []` allows no source at all |
-| `moderation` | Overrides the project's moderation default for this participant's video, if the project allows overrides |
+| `grants` | `{ publish?, subscribe?, sources?, message? }`. Everything omitted is allowed. `sources: []` allows no source at all. `message` allows sending messages to the room (receiving needs no grant) |
+| `moderation` | `true` turns moderation on for this participant's video even where the project's setting is off; `false` turns it off only if the project allows token overrides |
+| `maxResolution` | The room's maximum resolution: `'audio'`, `'720p'` (the default when omitted), `'1080p'` (Business plan) or `'2160p'` (4K, Enterprise plan). The first participant fixes the room's class; a value above the project's plan is refused when joining. `''` is the same as omitting it |
+| `moderationMode` | The room's moderation mode: `'auto'` (one frame every 1-5 seconds) or `'fixed'` (one frame every second, paid plans). Omitted (or `''`) keeps the project's setting. Honoured only if the project allows token overrides; the first participant fixes the room's mode |
 | `jti`, `now` | Token id and issue time. For tests; by default a fresh ULID and the current time |
 
 A viewer who may watch but not publish:
@@ -144,6 +144,7 @@ await client.participants.mute('standup', 'user-7', { muted: true, sources: ['mi
 | `client.rooms.list(params?)`, `.listAll(params?)` | `GET /v1/rooms` |
 | `client.rooms.get(room, { region }?)` | `GET /v1/rooms/{room}` |
 | `client.rooms.close(room, { region }?)` | `DELETE /v1/rooms/{room}` |
+| `client.rooms.sendMessage(room, { payload, topic?, to? }, { region }?)` | `POST /v1/rooms/{room}/messages` |
 | `client.participants.list(room, { region, cursor, limit }?)`, `.listAll(room, params?)` | `GET /v1/rooms/{room}/participants` |
 | `client.participants.remove(room, identity, { region, ban }?)` | `DELETE /v1/rooms/{room}/participants/{identity}` |
 | `client.participants.mute(room, identity, { muted, sources }, { region }?)` | `POST .../participants/{identity}/mute` |
@@ -279,7 +280,7 @@ try {
     // err.retryAfter seconds the server asked to wait (429, sometimes 503)
     if (err.code === 'not_found') return null; // the room is not active
   } else if (err instanceof ConnectionError) {
-    // err.code: 'network_error' | 'timeout' | 'aborted' | 'invalid_response'
+    // err.code: 'network_error' | 'timeout' | 'aborted'
   } else if (err instanceof ValidationError) {
     // err.field: the argument the SDK rejected before sending anything
   }
@@ -292,7 +293,9 @@ The documented REST codes are in `API_ERROR_CODES` (the `ApiErrorCode` type): `i
 `region_unknown`, `region_at_capacity`, `moderation_unavailable_in_region`, `payment_method_required`,
 `webhook_disabled` (409: test send or resend to a disabled endpoint) and `internal`. The API may add
 codes: an unknown code is passed through unchanged in `err.code` (`isKnownApiErrorCode(err.code)` is
-then `false`), so decide on it by `err.status`.
+then `false`), so decide on it by `err.status`. A response the SDK cannot read (a 2xx that is not
+JSON, or a body larger than 16 MiB) is an `ApiError` with code `invalid_response` and the response's
+status, as in the Go and Python SDKs.
 
 Every error extends `PurpleumeError` and has a `code`. The API secret is never logged and never
 part of an error message; a client or an `AccessToken` printed with `console.log` does not show it.
@@ -329,8 +332,10 @@ curl 'http://localhost:3000/token?room=standup&identity=user-42'
 ## Notes on the token format
 
 Tokens are EdDSA (Ed25519) JWTs. The signing key is not the API key secret but an Ed25519 key
-derived from it: `verifyKey = HMAC-SHA256(secret, "rtc-token-v1")`, then the 32-byte seed
-`HMAC-SHA256(verifyKey, "rtc-token-ed25519-v1")` (`deriveSigningKey`, `deriveSigningSeed`).
+derived from it: `keyMaterial = HMAC-SHA256(secret, "rtc-token-v1")` (`deriveTokenKeyMaterial`), then
+the 32-byte seed `HMAC-SHA256(keyMaterial, "rtc-token-ed25519-v1")` (`deriveSigningKey`, `deriveSigningSeed`).
+The key material signs tokens: keep it as secret as the API secret. `deriveVerifyKey` is its deprecated
+old name and will be removed in a later version.
 purpleUMe's media servers hold only the public key (`accessToken.publicKey`, `derivePublicKey`),
 which verifies tokens but cannot create them. The key id (`key_<ULID>`) in `kid` and `iss` is taken
 from the secret (`pum_sk_<ULID>_<random>`). Signing uses `node:crypto` (Ed25519 is built into
@@ -339,11 +344,6 @@ exactly the bytes the purpleUMe server and the Go and Python SDKs produce (same 
 line and paragraph separators U+2028 / U+2029, which `JSON.stringify` writes raw, are escaped as
 the server does). `name` and `metadata` must be well-formed Unicode: a string with a lone
 surrogate is rejected rather than signed differently.
-
-`new AccessToken({ apiSecret, algorithm: 'HS256' })` (or the `{ algorithm: 'HS256' }` argument of
-`createToken` / `signClaims`) signs the legacy HS256 format (HMAC-SHA256 with `verifyKey`). **The
-platform no longer accepts it (since 2026-12-05): such tokens are refused when joining a room.**
-Use the default.
 
 ## Development
 

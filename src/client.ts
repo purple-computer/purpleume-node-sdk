@@ -15,6 +15,7 @@ import type {
   RegionId,
   Room,
   RoomName,
+  SendMessageRequest,
   TokenRequest,
   TokenResponse,
   UsageReport,
@@ -29,11 +30,31 @@ import { VERSION } from './version.js';
 export const DEFAULT_BASE_URL = 'https://api.purpleume.com';
 export const DEFAULT_TIMEOUT_MS = 30_000;
 export const DEFAULT_MAX_RETRIES = 2;
+/** The most `maxRetries` may be (as in the Go and Python SDKs). */
+const MAX_RETRIES_LIMIT = 10;
+/** The longest `timeoutMs`: setTimeout fires at once for a longer delay. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function checkTimeoutMs(v: number): number {
+  if (typeof v !== 'number' || !(v > 0) || v > MAX_TIMEOUT_MS) {
+    throw new ValidationError('timeoutMs', `must be a positive number of milliseconds up to ${MAX_TIMEOUT_MS}`);
+  }
+  return v;
+}
+
+function checkMaxRetries(v: number): number {
+  if (!Number.isInteger(v) || v < 0 || v > MAX_RETRIES_LIMIT) {
+    throw new ValidationError('maxRetries', `must be an integer between 0 and ${MAX_RETRIES_LIMIT}`);
+  }
+  return v;
+}
 
 const RETRY_BASE_DELAY_MS = 500;
 const RETRY_MAX_DELAY_MS = 8_000;
 // A Retry-After longer than this is not waited for; the error is thrown instead.
 const MAX_RETRY_AFTER_MS = 60_000;
+// A response body larger than this is not read (the Go and Python SDKs stop at the same size).
+const MAX_RESPONSE_BYTES = 16 << 20;
 
 export interface ClientOptions {
   /** API key secret (`pum_sk_...`). Server-side only. */
@@ -231,6 +252,19 @@ export class RoomsApi {
   /** Disconnects every participant. The room can be re-created by joining again. */
   close(room: RoomName, params: RegionParams = {}, options?: RequestOptions): Promise<void> {
     return this.#send({ method: 'DELETE', path: roomPath(room), query: { region: params.region }, options });
+  }
+
+  /**
+   * Sends a small message to the participants who have messages open. They
+   * receive it without a sender. It is not stored: nobody gets it later.
+   *
+   * Throws an `ApiError` with code `not_found` when the room is not open or
+   * none of the identities in `to` is in it. After `unavailable` or a network
+   * error the message may have been delivered, so it is not sent again
+   * automatically.
+   */
+  sendMessage(room: RoomName, request: SendMessageRequest, params: RegionParams = {}, options?: RequestOptions): Promise<void> {
+    return this.#send({ method: 'POST', path: `${roomPath(room)}/messages`, query: { region: params.region }, body: request, options });
   }
 }
 
@@ -552,12 +586,8 @@ export class PurpleumeClient {
     }
     this.baseUrl = `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
 
-    this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    if (!(this.#timeoutMs > 0)) throw new ValidationError('timeoutMs', 'must be positive');
-    this.#maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
-    if (!Number.isInteger(this.#maxRetries) || this.#maxRetries < 0 || this.#maxRetries > 10) {
-      throw new ValidationError('maxRetries', 'must be an integer between 0 and 10');
-    }
+    this.#timeoutMs = checkTimeoutMs(options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    this.#maxRetries = checkMaxRetries(options.maxRetries ?? DEFAULT_MAX_RETRIES);
     const f = options.fetch ?? globalThis.fetch;
     if (typeof f !== 'function') throw new ValidationError('fetch', 'no global fetch found; use Node 18 or later, or pass one');
     this.#fetch = f;
@@ -588,13 +618,14 @@ export class PurpleumeClient {
     }
     const payload = call.body === undefined ? undefined : JSON.stringify(call.body);
     const signal = call.options?.signal;
-    const timeoutMs = call.options?.timeoutMs ?? this.#timeoutMs;
-    const maxRetries = call.options?.maxRetries ?? this.#maxRetries;
+    // The same limits as the client's own: Infinity retries would never end on a 429.
+    const timeoutMs = call.options?.timeoutMs === undefined ? this.#timeoutMs : checkTimeoutMs(call.options.timeoutMs);
+    const maxRetries = call.options?.maxRetries === undefined ? this.#maxRetries : checkMaxRetries(call.options.maxRetries);
     const repeatable = call.method !== 'POST' || call.safePost === true;
 
     for (let attempt = 0; ; attempt++) {
       const last = attempt >= maxRetries;
-      let res: { status: number; headers: Headers; text: string };
+      let res: { status: number; headers: Headers; text: string | undefined };
       try {
         res = await this.#attempt(call, url, payload, timeoutMs, signal);
       } catch (err) {
@@ -604,12 +635,16 @@ export class PurpleumeClient {
         }
         throw err;
       }
+      if (res.text === undefined) {
+        // Not retried: the same request would get the same answer.
+        throw invalidResponse(res.status, res.headers, `The response of ${call.method} ${call.path} is larger than ${MAX_RESPONSE_BYTES} bytes.`);
+      }
       if (res.status >= 200 && res.status < 300) {
         if (res.status === 204 || res.text === '') return undefined as T;
         try {
           return JSON.parse(res.text) as T;
         } catch (cause) {
-          throw new ConnectionError('invalid_response', `The response of ${call.method} ${call.path} is not JSON.`, { cause });
+          throw invalidResponse(res.status, res.headers, `The response of ${call.method} ${call.path} is not JSON.`, cause);
         }
       }
       const error = toApiError(res.status, res.headers, res.text);
@@ -635,7 +670,7 @@ export class PurpleumeClient {
     payload: string | undefined,
     timeoutMs: number,
     signal: AbortSignal | undefined,
-  ): Promise<{ status: number; headers: Headers; text: string }> {
+  ): Promise<{ status: number; headers: Headers; text: string | undefined }> {
     if (signal?.aborted) throw new ConnectionError('aborted', 'The request was aborted.');
     const controller = new AbortController();
     let timedOut = false;
@@ -652,7 +687,7 @@ export class PurpleumeClient {
       const init: RequestInit = { method: call.method, headers, signal: controller.signal, redirect: 'manual' };
       if (payload !== undefined) init.body = payload;
       const res = await this.#fetch(url, init);
-      return { status: res.status, headers: res.headers, text: await res.text() };
+      return { status: res.status, headers: res.headers, text: await readCapped(res, MAX_RESPONSE_BYTES) };
     } catch (cause) {
       if (timedOut) throw new ConnectionError('timeout', `${call.method} ${call.path} timed out after ${timeoutMs} ms.`, { cause });
       if (signal?.aborted) throw new ConnectionError('aborted', 'The request was aborted.', { cause });
@@ -663,6 +698,48 @@ export class PurpleumeClient {
       signal?.removeEventListener('abort', onAbort);
     }
   }
+}
+
+/**
+ * The body as text, or `undefined` when it is larger than `limit` bytes
+ * (what is left of it is not read).
+ */
+async function readCapped(res: Response, limit: number): Promise<string | undefined> {
+  const declared = Number(res.headers.get('content-length') ?? NaN);
+  if (Number.isFinite(declared) && declared > limit) {
+    await res.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
+  if (!res.body) return await res.text();
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => undefined);
+      return undefined;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+/**
+ * A response the SDK cannot read (not JSON, or too large): an `ApiError`
+ * with code `invalid_response` and the response's status, as in the Go and
+ * Python SDKs.
+ */
+function invalidResponse(status: number, headers: Headers, message: string, cause?: unknown): ApiError {
+  return new ApiError({ code: 'invalid_response', message, status, requestId: headers.get('x-request-id') ?? undefined, cause });
 }
 
 function describe(err: unknown): string {

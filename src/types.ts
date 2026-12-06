@@ -20,6 +20,8 @@ export interface Grants {
    * no source at all (it is kept in the token).
    */
   sources?: readonly TrackSource[] | undefined;
+  /** The participant may send messages to the room. Receiving them needs no grant. */
+  message?: boolean | undefined;
 }
 
 /** Body of `POST /v1/tokens`. */
@@ -35,7 +37,7 @@ export interface TokenRequest {
   /** Seconds until the token expires, 60 to 86400. Default 3600. */
   ttl?: number | undefined;
   grants?: Grants | undefined;
-  /** Override the project's moderation default for this participant's video. */
+  /** `true` turns moderation on for this participant's video; `false` turns it off if the project allows token overrides. */
   moderation?: boolean | undefined;
   /** The room's maximum resolution (`720p` when absent). `1080p` needs the Business plan and `2160p` (4K) the Enterprise plan; a value above the project's plan is refused (403 `plan_resolution_limit`). */
   maxResolution?: 'audio' | '720p' | '1080p' | '2160p' | undefined;
@@ -119,6 +121,24 @@ export interface Track {
   source: TrackSource;
   muted: boolean;
   moderation?: 'off' | 'clear' | 'flagged' | 'unavailable';
+  /**
+   * Simulcast layers of a video track, lowest resolution first. Absent for
+   * audio, for video sent as a single layer (screen share, most WHIP
+   * encoders) and when the layers are not known.
+   */
+  layers?: TrackLayer[];
+}
+
+/** One simulcast layer of a video track. */
+export interface TrackLayer {
+  /** `q`: quarter, `h`: half, `f`: full resolution. */
+  rid: 'q' | 'h' | 'f';
+  /** Pixels, when known. The publisher's encoder may scale a layer down at any time. */
+  width?: number;
+  /** Pixels, when known. */
+  height?: number;
+  /** Whether the publisher is sending this layer now. */
+  active: boolean;
 }
 
 export interface Participant {
@@ -137,6 +157,16 @@ export interface MuteParticipantRequest {
   muted: boolean;
   /** Limit to these sources. Omit for all. */
   sources?: readonly TrackSource[] | undefined;
+}
+
+/** Body of `POST /v1/rooms/{room}/messages`. */
+export interface SendMessageRequest {
+  /** The message, at most 4096 bytes of UTF-8. The server does not read it. */
+  payload: string;
+  /** Sorts messages on the receiving side: 1-64 characters of A-Z a-z 0-9 _ . : - */
+  topic?: string | undefined;
+  /** 1-16 identities that receive the message. Omit for everybody in the room. */
+  to?: readonly Identity[] | undefined;
 }
 
 export interface UsageReport {
@@ -164,18 +194,41 @@ export interface UsageReport {
     /** End of the current billing period (ISO 8601, UTC, exclusive). The free tier resets at this instant. */
     periodEnd?: string;
     participantMinutesIncluded?: number;
-    /** Participant minutes of every room class (audio, 720p, 1080p). */
+    /** Participant minutes of every room class (audio, 720p, 1080p, 2160p). */
     participantMinutesUsed?: number;
     moderationMinutesIncluded?: number;
     moderationMinutesUsed?: number;
     /** The period's usage at the published prices, in US dollars with cents (`"12.34"`). */
     usedUsd?: string;
-    /** The free allowance of the period in US dollars (`"100.00"`). */
+    /** The free allowance of the period in US dollars: `baseAllowanceUsd` plus `alphaCreditUsd` (`"300.00"`). */
     allowanceUsd?: string;
-    /** On the Free plan and used up: new joins are refused until `periodEnd` or a payment card. */
+    /** The base free allowance of the period in US dollars (`"100.00"`). */
+    baseAllowanceUsd?: string;
+    /** The beta credit of the period in US dollars (`"200.00"` for a period that starts during the beta, `"0.00"` after). */
+    alphaCreditUsd?: string;
+    /** What the account's valid credits (coupons and credits granted by purpleUMe) still hold now, in US dollars. */
+    creditsAvailableUsd?: string;
+    /** What credits paid for in this period, in US dollars. */
+    creditsUsedUsd?: string;
+    /**
+     * Real-time estimate of the usage this period bills beyond the allowance, the plan credit and
+     * credits (paid plans; `"0.00"` on the Free plan). Plan fees are not included; the invoice is the authority.
+     */
+    billableUsd?: string;
+    /** The spending limit of a Pro or Business account for the period in US dollars. Absent when no limit applies. */
+    spendingLimitUsd?: string;
+    /** The Pro or Business account reached its spending limit: new joins are refused until the next period or until the limit is raised. */
+    spendingLimitReached?: boolean;
+    /** On the Free plan and used up (allowance and credits): new joins are refused until `periodEnd`, a new credit or a paid plan. */
     allowanceExceeded?: boolean;
-    /** A payment card is on file (Pro plan): no allowance applies. */
+    /** On a paid plan (Pro, Business or Enterprise): the allowance is not enforced (the spending limit is, on Pro and Business). The field keeps its earlier name. */
     pro?: boolean;
+    /** The account's plan. */
+    plan?: 'free' | 'pro' | 'business' | 'enterprise' | (string & {});
+    /** The usage the plan covers in this period in US dollars (`"200.00"` on Business). Absent without a plan credit. */
+    planCreditUsd?: string;
+    /** Real-time estimate of what the plan credit paid in this period, in US dollars. Absent without a plan credit. */
+    planCreditUsedUsd?: string;
   };
 }
 
@@ -274,10 +327,15 @@ export interface ModerationSettings {
   sources?: Array<'camera' | 'screen'>;
   /** `open`: keep forwarding while moderation is unavailable. `closed`: stop until it recovers. */
   failMode: FailMode;
-  /** Let a token's `moderation` field override `enabled` (and `moderationMode` override `mode`). */
+  /** Let a token's `moderation: false` turn moderation off for its participant (and `moderationMode` override `mode`); `moderation: true` works without it. */
   allowTokenOverride: boolean;
   /** Allow frames to be analysed outside the room's region when its moderation mode is `remote`. */
   allowRemoteProcessing: boolean;
+  /**
+   * Allow embeddings (feature vectors, never images) derived from this project's video to be used to
+   * train the first-stage classifier (default `false`). Absent from older servers.
+   */
+  allowDistillation?: boolean;
   /**
    * Allow frames the first stage finds suspicious to go to the external moderation service of the
    * second stage (default `true`). `false` keeps every frame in-house: the first stage alone decides.
@@ -297,6 +355,7 @@ export interface ModerationSettingsPatch {
   mode?: ModerationMode | undefined;
   allowTokenOverride?: boolean | undefined;
   allowRemoteProcessing?: boolean | undefined;
+  allowDistillation?: boolean | undefined;
   allowExternalProcessing?: boolean | undefined;
 }
 
@@ -339,7 +398,9 @@ export type ParticipantLeftReason =
   | 'room_closed'
   | 'account_suspended'
   | 'moderation'
-  | 'server_restart';
+  | 'server_restart'
+  /** The account is on the Free plan and its free allowance is used up (the room was closed). */
+  | 'free_allowance_exhausted';
 
 export interface ParticipantEventData {
   room: { name: string; sid: string };
@@ -372,7 +433,8 @@ export interface ModerationFlaggedData {
   incidentId: string;
   room: { name?: string; sid?: string };
   participant: { sid?: string; identity?: string };
-  track: { sid?: string; source?: TrackSource };
+  /** The flagged track. Moderation analyses video, so `kind` is `video` today. */
+  track: { sid?: string; kind?: TrackKind; source?: TrackSource };
   category: ModerationCategory;
   /** 0 to 1. */
   score: number;
@@ -386,14 +448,18 @@ export interface ModerationAvailabilityData {
 }
 
 export interface FreeTierThresholdData {
-  /** `free_allowance`: the free tier, an amount (`used` and `included` in micro-dollars). */
-  meter: 'free_allowance' | 'participant_minutes' | 'participant_minutes_1080p' | 'participant_minutes_audio' | 'moderation_minutes' | 'moderation_fixed_minutes';
+  /**
+   * `free_allowance`: the free tier, an amount (`used` and `included` in micro-dollars).
+   * `spending_limit` (Pro and Business plans): `used` is the billed usage and `included` the
+   * spending limit, both in micro-dollars.
+   */
+  meter: 'free_allowance' | 'spending_limit' | 'participant_minutes' | 'participant_minutes_1080p' | 'participant_minutes_audio' | 'moderation_minutes' | 'moderation_fixed_minutes';
   percent: 80 | 100;
   used: number;
   included: number;
-  /** With meter `free_allowance`: the usage in US dollars (`"80.00"`). */
+  /** With meter `free_allowance` or `spending_limit`: the usage in US dollars (`"80.00"`). */
   usedUsd?: string;
-  /** With meter `free_allowance`: the allowance in US dollars (`"100.00"`). */
+  /** With meter `free_allowance`: the allowance in US dollars (`"300.00"`); with `spending_limit`: the limit. */
   allowanceUsd?: string;
   /** Start of the billing period the free tier is counted in (ISO 8601, UTC, inclusive). */
   periodStart: string;
@@ -482,6 +548,7 @@ export const API_ERROR_CODES = [
   'payment_method_required',
   'webhook_disabled',
   'internal',
+  'unavailable',
 ] as const;
 
 /** Error codes of the API. The list can grow (see {@link API_ERROR_CODES}). */

@@ -17,7 +17,7 @@ const MAX_SIGNATURES = 8;
 const MAX_INT64 = 9223372036854775807n;
 
 export interface VerifyWebhookOptions {
-  /** Accepted age of the signature in either direction, in seconds. Default 300. */
+  /** Accepted age of the signature in either direction, in seconds. Default 300; 0 or less also means the default. */
   toleranceSeconds?: number | undefined;
   /** Time to verify at (a Date, or Unix seconds). Default: now. For tests. */
   now?: Date | number | undefined;
@@ -82,8 +82,10 @@ export function verifyWebhookSignature(
     throw new ValidationError('secret', 'the webhook signing secret is empty');
   }
   const body = toBytes(rawBody);
-  const tolerance = options.toleranceSeconds ?? DEFAULT_TOLERANCE_SECONDS;
-  if (typeof tolerance !== 'number' || !(tolerance > 0)) throw new ValidationError('toleranceSeconds', 'must be a positive number');
+  let tolerance = options.toleranceSeconds ?? DEFAULT_TOLERANCE_SECONDS;
+  if (typeof tolerance !== 'number' || Number.isNaN(tolerance)) throw new ValidationError('toleranceSeconds', 'must be a number');
+  // Like the server and the Go and Python SDKs, 0 or less means the default.
+  if (tolerance <= 0) tolerance = DEFAULT_TOLERANCE_SECONDS;
   const now = unixSeconds(options.now);
 
   let header: string;

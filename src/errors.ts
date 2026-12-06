@@ -17,8 +17,10 @@ export class ApiError extends PurpleumeError {
   /**
    * Stable error code of the API. `unknown` when the response carried no
    * error envelope (a proxy answered) and the status maps to no code.
+   * `invalid_response` when the SDK could not read the response: a 2xx that
+   * is not JSON, or a body larger than 16 MiB (`status` is the response's).
    */
-  declare readonly code: ApiErrorCode | 'unknown' | (string & {});
+  declare readonly code: ApiErrorCode | 'unknown' | 'invalid_response' | (string & {});
   /** HTTP status. */
   readonly status: number;
   /** Identifies the request in purpleUMe's logs; quote it to support. */
@@ -26,8 +28,15 @@ export class ApiError extends PurpleumeError {
   /** Seconds the server asked to wait (429, sometimes 503). */
   readonly retryAfter: number | undefined;
 
-  constructor(init: { code: string; message: string; status: number; requestId?: string | undefined; retryAfter?: number | undefined }) {
-    super(init.code, init.message);
+  constructor(init: {
+    code: string;
+    message: string;
+    status: number;
+    requestId?: string | undefined;
+    retryAfter?: number | undefined;
+    cause?: unknown;
+  }) {
+    super(init.code, init.message, init.cause === undefined ? undefined : { cause: init.cause });
     this.status = init.status;
     this.requestId = init.requestId;
     this.retryAfter = init.retryAfter;
@@ -45,6 +54,7 @@ export function isKnownApiErrorCode(code: unknown): code is ApiErrorCode {
 
 /** The request did not get a response: network failure, timeout, or abort. */
 export class ConnectionError extends PurpleumeError {
+  /** `invalid_response` is no longer used: an unreadable response is an {@link ApiError} with that code. */
   declare readonly code: 'network_error' | 'timeout' | 'aborted' | 'invalid_response';
 }
 

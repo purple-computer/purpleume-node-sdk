@@ -14,6 +14,7 @@ import {
   decodeToken,
   derivePublicKey,
   deriveSigningSeed,
+  deriveTokenKeyMaterial,
   deriveVerifyKey,
   isValidIdentity,
   isValidRegion,
@@ -27,15 +28,13 @@ import { API_SECRET, KEY_ID, here, readJson, testdata } from './helpers.js';
 interface Vector {
   name: string;
   secret: string;
-  verifyKeyHex?: string;
+  keyMaterialHex?: string;
   ed25519SeedHex?: string;
   publicKey?: string;
   claims: TokenClaims;
   headerJson?: string;
   payloadJson: string;
   token: string;
-  hs256HeaderJson?: string;
-  hs256Token?: string;
 }
 interface VectorFile {
   rules?: string[];
@@ -49,7 +48,11 @@ const segment = (token: string, i: number): string => Buffer.from(token.split('.
 
 /** Asserts that the SDK reproduces a vector byte for byte. */
 function check(v: Vector): void {
-  if (v.verifyKeyHex) expect(deriveVerifyKey(v.secret).toString('hex')).toBe(v.verifyKeyHex);
+  if (v.keyMaterialHex) {
+    expect(deriveTokenKeyMaterial(v.secret).toString('hex')).toBe(v.keyMaterialHex);
+    // The deprecated name gives the same bytes.
+    expect(deriveVerifyKey(v.secret).toString('hex')).toBe(v.keyMaterialHex);
+  }
   if (v.ed25519SeedHex) expect(deriveSigningSeed(v.secret).toString('hex')).toBe(v.ed25519SeedHex);
   if (v.publicKey) {
     expect(derivePublicKey(v.secret)).toBe(v.publicKey);
@@ -64,10 +67,6 @@ function check(v: Vector): void {
   const [h, p, s] = token.split('.');
   const pub = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: derivePublicKey(v.secret) }, format: 'jwk' });
   expect(cryptoVerify(null, Buffer.from(`${h}.${p}`), pub, Buffer.from(s ?? '', 'base64url'))).toBe(true);
-  if (v.hs256Token) {
-    expect(signClaims(v.secret, v.claims, { algorithm: 'HS256' })).toBe(v.hs256Token);
-    if (v.hs256HeaderJson) expect(segment(v.hs256Token, 0)).toBe(v.hs256HeaderJson);
-  }
   const decoded = decodeToken(token);
   expect(decoded.header).toEqual({ alg: 'EdDSA', typ: 'JWT', kid: v.claims.iss });
   expect(decoded.claims).toEqual(v.claims);
@@ -167,16 +166,9 @@ describe('mint', () => {
     expect(decodeToken(at.mint({ room: 'r', identity: 'u', region: 'ams' })).claims.region).toBe('ams');
   });
 
-  it('signs EdDSA by default and HS256 (legacy) only when asked', () => {
-    expect(at.algorithm).toBe('EdDSA');
-    const legacy = new AccessToken({ apiSecret: API_SECRET, algorithm: 'HS256' });
-    expect(legacy.algorithm).toBe('HS256');
-    expect(decodeToken(legacy.mint(base)).header.alg).toBe('HS256');
-    expect(decodeToken(createToken(API_SECRET, base, { algorithm: 'HS256' })).header.alg).toBe('HS256');
+  it('signs EdDSA', () => {
+    expect(decodeToken(at.mint(base)).header.alg).toBe('EdDSA');
     expect(decodeToken(createToken(API_SECRET, base)).header.alg).toBe('EdDSA');
-    for (const bad of ['none', 'RS256', 'hs256', 'eddsa']) {
-      expect(() => new AccessToken({ apiSecret: API_SECRET, algorithm: bad as 'EdDSA' }), bad).toThrow(ValidationError);
-    }
   });
 
   it('writes a ULID whose first 10 characters encode the time', () => {
@@ -188,9 +180,9 @@ describe('mint', () => {
   });
 
   it('keeps the wire order whatever order the options come in', () => {
-    const token = at.mint({ moderation: false, grants: { sources: ['screen'], subscribe: false, publish: true }, metadata: 'm', name: 'n', jti: 'j', now: 1794700800, ...base });
+    const token = at.mint({ moderation: false, grants: { message: false, sources: ['screen'], subscribe: false, publish: true }, metadata: 'm', name: 'n', jti: 'j', now: 1794700800, ...base });
     expect(segment(token, 1)).toBe(
-      `{"iss":"${KEY_ID}","aud":"rtc","sub":"user-42","jti":"j","iat":1794700800,"nbf":1794700800,"exp":1794704400,"room":"standup","region":"sjc","name":"n","metadata":"m","grants":{"publish":true,"subscribe":false,"sources":["screen"]},"moderation":false}`,
+      `{"iss":"${KEY_ID}","aud":"rtc","sub":"user-42","jti":"j","iat":1794700800,"nbf":1794700800,"exp":1794704400,"room":"standup","region":"sjc","name":"n","metadata":"m","grants":{"publish":true,"subscribe":false,"sources":["screen"],"message":false},"moderation":false}`,
     );
   });
 
@@ -305,6 +297,8 @@ describe('API secret handling', () => {
       'pum_sk_81JCM4T8Z2Q0V7N3K5R9XB6DYE_SUPERSECRETVALUE', // ULID overflow (first character > 7)
       'pum_sk_01JCM4T8Z2Q0V7N3K5R9XB6DY_SUPERSECRETVALUE', // ULID too short
       'pum_sk_01JCM4T8Z2Q0V7N3K5R9XB6DYE_SUPER SECRET',
+      'pum_sk_01JCM4T8Z2Q0V7N3K5R9XB6DYE_SUPERSECRETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', // random part of 42 characters (the server's is 43)
+      'pum_sk_01JCM4T8Z2Q0V7N3K5R9XB6DYE_SUPERSECRETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', // random part of 44 characters
     ];
     for (const secret of bad) {
       for (const make of [() => new AccessToken({ apiSecret: secret }), () => new PurpleumeClient({ apiSecret: secret }), () => createToken(secret, { room: 'r', identity: 'u', region: 'sjc' })]) {
@@ -323,12 +317,12 @@ describe('API secret handling', () => {
   });
 
   it('does not reveal the secret or the derived key when printed', () => {
-    const verifyKeyHex = deriveVerifyKey(API_SECRET).toString('hex');
+    const keyMaterialHex = deriveTokenKeyMaterial(API_SECRET).toString('hex');
     const seed = deriveSigningSeed(API_SECRET);
     for (const value of [new AccessToken({ apiSecret: API_SECRET }), new PurpleumeClient({ apiSecret: API_SECRET })]) {
       for (const text of [inspect(value, { depth: 5, showHidden: true }), JSON.stringify(value), String(value), Object.keys(value).join()]) {
         expect(text).not.toContain('AAECAwQF');
-        expect(text).not.toContain(verifyKeyHex.slice(0, 16));
+        expect(text).not.toContain(keyMaterialHex.slice(0, 16));
         expect(text).not.toContain(seed.toString('hex').slice(0, 16));
         expect(text).not.toContain(seed.toString('base64url').slice(0, 16));
       }
@@ -342,6 +336,15 @@ describe('decodeToken', () => {
       expect(() => decodeToken(token), token.slice(0, 20)).toThrow(ValidationError);
     }
     expect(() => decodeToken(undefined as unknown as string)).toThrow(ValidationError);
+  });
+
+  it('treats an empty maxResolution / moderationMode as not set, like the server and the Go SDK', () => {
+    const options = { room: 'r', identity: 'u', region: 'sjc', jti: 'j', now: 1794700800 };
+    const empty = createToken(API_SECRET, { ...options, maxResolution: '', moderationMode: '' } as unknown as MintOptions);
+    const { claims } = decodeToken(empty);
+    expect('maxResolution' in claims).toBe(false);
+    expect('moderationMode' in claims).toBe(false);
+    expect(empty).toBe(createToken(API_SECRET, options));
   });
 
   it('accepts 2160p (4K) as maxResolution', () => {

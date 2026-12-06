@@ -23,6 +23,7 @@ export {
   derivePublicKey,
   deriveSigningKey,
   deriveSigningSeed,
+  deriveTokenKeyMaterial,
   deriveVerifyKey,
   isValidIdentity,
   isValidRegion,
@@ -30,7 +31,7 @@ export {
   keyIdFromSecret,
   signClaims,
 } from './token.js';
-export type { DecodedToken, MaxResolution, MintOptions, TokenAlgorithm, TokenClaims, TokenClaimsInput, TokenHeader } from './token.js';
+export type { DecodedToken, MaxResolution, MintOptions, TokenClaims, TokenClaimsInput, TokenHeader } from './token.js';
 export {
   DEFAULT_BASE_URL,
   DEFAULT_MAX_RETRIES,

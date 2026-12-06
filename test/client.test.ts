@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { API_ERROR_CODES, ApiError, ConnectionError, PurpleumeClient, PurpleumeError, VERSION, ValidationError, isKnownApiErrorCode } from '../src/index.js';
-import type { ClientOptions, Region } from '../src/index.js';
+import type { ClientOptions, Region, RequestOptions } from '../src/index.js';
 import { API_SECRET, KEY_ID, errorBody, here, startStub, tick } from './helpers.js';
 import type { Reply, Stub } from './helpers.js';
 
@@ -203,6 +203,14 @@ describe('requests', () => {
       want: 'DELETE /v1/rooms/standup/participants/user-42',
     },
     {
+      name: 'sendMessage',
+      reply: { status: 204 },
+      run: (c) => c.rooms.sendMessage('standup', { payload: '日本 "x"', topic: 'agent.state', to: ['user-42'] }, { region: 'sjc' }),
+      want: 'POST /v1/rooms/standup/messages?region=sjc',
+      body: { payload: '日本 "x"', topic: 'agent.state', to: ['user-42'] },
+      result: undefined,
+    },
+    {
       name: 'muteParticipant',
       reply: { status: 204 },
       run: (c) => c.participants.mute('standup', 'user-42', { muted: true, sources: ['microphone'] }, { region: 'sjc' }),
@@ -394,8 +402,12 @@ describe('requests', () => {
       { baseUrl: 'https://api.example.com?x=1' },
       { baseUrl: 'https://user:pw@api.example.com' },
       { timeoutMs: 0 },
+      { timeoutMs: Infinity },
+      { timeoutMs: Number.NaN },
       { maxRetries: -1 },
       { maxRetries: 1.5 },
+      { maxRetries: 11 },
+      { maxRetries: Infinity },
       { userAgent: 'x\r\nInjected: 1' },
     ];
     for (const options of bad) {
@@ -559,11 +571,45 @@ describe('error mapping', () => {
     expect(moved).toBeInstanceOf(ApiError);
     expect(moved.status).toBe(302);
     expect(redirect.stub.requests).toHaveLength(1);
-    // A 2xx that is not JSON is an error, not `undefined`.
-    const html = await setup([{ status: 200, body: '<html>' }]);
-    const invalid = (await rejection(html.client.rooms.get('standup'))) as ConnectionError;
-    expect(invalid).toBeInstanceOf(ConnectionError);
+    // A 2xx that is not JSON is an error, not `undefined`: an ApiError, as in Go and Python.
+    const html = await setup([{ status: 200, body: '<html>', headers: { 'x-request-id': 'req_html' } }]);
+    const invalid = (await rejection(html.client.rooms.get('standup'))) as ApiError;
+    expect(invalid).toBeInstanceOf(ApiError);
     expect(invalid.code).toBe('invalid_response');
+    expect(invalid.status).toBe(200);
+    expect(invalid.requestId).toBe('req_html');
+    expect(invalid.cause).toBeInstanceOf(SyntaxError);
+    expect(html.stub.requests).toHaveLength(1);
+  });
+
+  it('does not read a response larger than 16 MiB, and does not retry it', async () => {
+    const big = 'x'.repeat((16 << 20) + 1);
+    const declared = await setup([{ status: 200, body: big }]);
+    const tooLarge = (await rejection(declared.client.rooms.list())) as ApiError;
+    expect(tooLarge).toBeInstanceOf(ApiError);
+    expect(tooLarge.code).toBe('invalid_response');
+    expect(tooLarge.status).toBe(200);
+    expect(declared.stub.requests).toHaveLength(1);
+
+    // Without Content-Length (chunked), reading stops at the limit.
+    let pulled = 0;
+    const chunk = new Uint8Array(1 << 20).fill(0x20);
+    const endless: typeof fetch = async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled += chunk.byteLength;
+            controller.enqueue(chunk);
+          },
+        }),
+        { status: 500 },
+      );
+    const client = new PurpleumeClient({ apiSecret: API_SECRET, baseUrl: 'http://127.0.0.1:9', fetch: endless, maxRetries: 0 });
+    const chunked = (await rejection(client.rooms.list())) as ApiError;
+    expect(chunked).toBeInstanceOf(ApiError);
+    expect(chunked.code).toBe('invalid_response');
+    expect(chunked.status).toBe(500);
+    expect(pulled).toBeLessThanOrEqual((16 << 20) + 2 * chunk.byteLength);
   });
 });
 
@@ -647,6 +693,23 @@ describe('retries', () => {
     expect(b.stub.requests).toHaveLength(1);
   });
 
+  it('validates maxRetries and timeoutMs given per call, before sending', async () => {
+    const { stub, client } = await setup([limited], slow);
+    const bad: RequestOptions[] = [
+      { maxRetries: Infinity },
+      { maxRetries: 11 },
+      { maxRetries: -1 },
+      { maxRetries: 0.5 },
+      { timeoutMs: Infinity },
+      { timeoutMs: 0 },
+      { timeoutMs: Number.NaN },
+    ];
+    for (const options of bad) {
+      await expect(client.rooms.list({}, options), JSON.stringify(options)).rejects.toThrow(ValidationError);
+    }
+    expect(stub.requests).toHaveLength(0);
+  });
+
   const down: Reply = { status: 503, body: errorBody('internal', 'Internal error.') };
   const policy: Array<[string, (c: PurpleumeClient) => Promise<unknown>, number]> = [
     ['GET', (c) => c.rooms.list(), 3],
@@ -654,6 +717,7 @@ describe('retries', () => {
     ['PATCH', (c) => c.moderation.updateSettings({ enabled: true }), 3],
     ['POST /v1/tokens (safe)', (c) => c.tokens.create({ room: 'r', identity: 'u' }), 3],
     ['POST mute (safe)', (c) => c.participants.mute('r', 'u', { muted: true }), 3],
+    ['POST message', (c) => c.rooms.sendMessage('r', { payload: 'x' }), 1],
     ['POST create webhook', (c) => c.webhooks.create({ url: 'https://example.com/h' }), 1],
     ['POST rotate secret', (c) => c.webhooks.rotateSecret('wh_1'), 1],
     ['POST test', (c) => c.webhooks.test('wh_1'), 1],

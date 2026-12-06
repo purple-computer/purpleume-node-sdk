@@ -31,7 +31,7 @@ const IDENTITY_RE = /^[A-Za-z0-9_.:@-]{1,128}$/;
 const REGION_RE = /^([a-z]{3}[0-9]?|global)$/;
 // pum_sk_<ULID of the key id>_<random>. The random part is base64url and may
 // itself contain "_"; the ULID has a fixed length, so the split is unambiguous.
-const SECRET_RE = /^pum_sk_([0-7][0-9A-HJKMNP-TV-Z]{25})_[A-Za-z0-9_-]+$/;
+const SECRET_RE = /^pum_sk_([0-7][0-9A-HJKMNP-TV-Z]{25})_[A-Za-z0-9_-]{43}$/;
 const PRINTABLE_ASCII_RE = /^[\x21-\x7e]+$/;
 const SOURCES: readonly string[] = ['camera', 'microphone', 'screen'];
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -76,13 +76,6 @@ export interface TokenClaims {
   moderationMode?: ModerationMode | undefined;
 }
 
-/**
- * JWS algorithm a token is signed with. `EdDSA` (Ed25519) is the default:
- * purpleUMe's media servers hold only the public key. `HS256` is the legacy
- * format, accepted by the platform only during a transition period.
- */
-export type TokenAlgorithm = 'EdDSA' | 'HS256';
-
 /** A room's maximum resolution (claim `maxResolution`). */
 export type MaxResolution = 'audio' | '720p' | '1080p' | '2160p';
 
@@ -116,7 +109,7 @@ export interface MintOptions {
   metadata?: string | undefined;
   /** What the participant may do. Omit to allow everything. */
   grants?: Grants | undefined;
-  /** Override the project's moderation default for this participant's video. */
+  /** `true` turns moderation on for this participant's video; `false` turns it off if the project allows token overrides. */
   moderation?: boolean | undefined;
   /**
    * The room's maximum resolution: `audio`, `720p` (the default), `1080p`
@@ -162,19 +155,31 @@ export function keyIdFromSecret(apiSecret: string): string {
 }
 
 /**
- * Returns `HMAC-SHA256(key = secret, message = "rtc-token-v1")`: the key of
- * legacy HS256 tokens, and the input of {@link deriveSigningKey}.
+ * Returns `HMAC-SHA256(key = secret, message = "rtc-token-v1")`: the
+ * input of {@link deriveSigningKey}. Whoever has it can sign tokens, so keep it as
+ * secret as the API secret. It does not verify anything; to verify a token, use
+ * {@link derivePublicKey}.
  */
-export function deriveVerifyKey(apiSecret: string): Buffer {
+export function deriveTokenKeyMaterial(apiSecret: string): Buffer {
   return createHmac('sha256', Buffer.from(apiSecret, 'utf8')).update(DERIVE_LABEL).digest();
 }
 
 /**
+ * The old name of {@link deriveTokenKeyMaterial}. Despite the name, its result
+ * signs tokens and must be kept secret.
+ *
+ * @deprecated Use {@link deriveTokenKeyMaterial}; this name will be removed in a later version.
+ */
+export function deriveVerifyKey(apiSecret: string): Buffer {
+  return deriveTokenKeyMaterial(apiSecret);
+}
+
+/**
  * Returns the 32-byte Ed25519 seed of the signing key:
- * `HMAC-SHA256(key = deriveVerifyKey(secret), message = "rtc-token-ed25519-v1")`.
+ * `HMAC-SHA256(key = deriveTokenKeyMaterial(secret), message = "rtc-token-ed25519-v1")`.
  */
 export function deriveSigningSeed(apiSecret: string): Buffer {
-  return createHmac('sha256', deriveVerifyKey(apiSecret)).update(SIGNING_KEY_LABEL).digest();
+  return createHmac('sha256', deriveTokenKeyMaterial(apiSecret)).update(SIGNING_KEY_LABEL).digest();
 }
 
 /** Returns the Ed25519 private key connection tokens are signed with (docs/protocol.md 2.1). */
@@ -262,10 +267,12 @@ function buildPayload(keyId: string, c: TokenClaimsInput): Record<string, unknow
   const name = checkText('name', c.name, MAX_NAME_LENGTH);
   const metadata = checkText('metadata', c.metadata, MAX_METADATA_LENGTH);
   const moderation = checkBoolean('moderation', c.moderation);
-  if (c.maxResolution !== undefined && c.maxResolution !== null && !RESOLUTIONS.includes(c.maxResolution as string)) {
+  // Like the server and the Go SDK, an empty maxResolution / moderationMode
+  // means "not set" and is left out of the token.
+  if (c.maxResolution !== undefined && c.maxResolution !== null && (c.maxResolution as string) !== '' && !RESOLUTIONS.includes(c.maxResolution as string)) {
     throw new ValidationError('maxResolution', 'must be "audio", "720p", "1080p" or "2160p"');
   }
-  if (c.moderationMode !== undefined && c.moderationMode !== null && !MODERATION_MODES.includes(c.moderationMode as string)) {
+  if (c.moderationMode !== undefined && c.moderationMode !== null && (c.moderationMode as string) !== '' && !MODERATION_MODES.includes(c.moderationMode as string)) {
     throw new ValidationError('moderationMode', 'must be "auto" or "fixed"');
   }
 
@@ -293,6 +300,8 @@ function buildPayload(keyId: string, c: TokenClaimsInput): Record<string, unknow
       // An empty array is kept: it means no source may be published.
       grants['sources'] = [...(sources as TrackSource[])];
     }
+    const message = checkBoolean('grants.message', c.grants.message);
+    if (message !== undefined) grants['message'] = message;
     payload['grants'] = grants;
   }
   if (moderation !== undefined) payload['moderation'] = moderation;
@@ -317,28 +326,13 @@ function encodeJson(value: unknown): string {
   return JSON.stringify(value).replace(LINE_SEPARATOR, `${BACKSLASH}u2028`).replace(PARAGRAPH_SEPARATOR, `${BACKSLASH}u2029`);
 }
 
-interface SigningKeys {
-  algorithm: TokenAlgorithm;
-  verifyKey: Buffer;
-  signingKey: KeyObject;
-}
-
-function sign(keyId: string, keys: SigningKeys, claims: TokenClaimsInput): string {
+function sign(keyId: string, signingKey: KeyObject, claims: TokenClaimsInput): string {
   const payload = encodeJson(buildPayload(keyId, claims));
   // The key id is "key_" + ULID, so it needs no JSON escaping.
-  const header = `{"alg":"${keys.algorithm}","typ":"JWT","kid":"${keyId}"}`;
+  const header = `{"alg":"EdDSA","typ":"JWT","kid":"${keyId}"}`;
   const signingInput = `${Buffer.from(header, 'utf8').toString('base64url')}.${Buffer.from(payload, 'utf8').toString('base64url')}`;
-  const sig =
-    keys.algorithm === 'HS256'
-      ? createHmac('sha256', keys.verifyKey).update(signingInput).digest('base64url')
-      : cryptoSign(null, Buffer.from(signingInput, 'utf8'), keys.signingKey).toString('base64url');
+  const sig = cryptoSign(null, Buffer.from(signingInput, 'utf8'), signingKey).toString('base64url');
   return `${signingInput}.${sig}`;
-}
-
-function checkAlgorithm(value: unknown): TokenAlgorithm {
-  if (value === undefined || value === null) return 'EdDSA';
-  if (value !== 'EdDSA' && value !== 'HS256') throw new ValidationError('algorithm', 'must be "EdDSA" or "HS256"');
-  return value;
 }
 
 /** Returns a ULID for `ms`: 48 bits of milliseconds, 80 random bits. */
@@ -371,24 +365,16 @@ function newUlid(ms: number): string {
 export class AccessToken {
   /** Id of the API key (`key_...`). */
   readonly keyId: string;
-  /** Algorithm the tokens are signed with (`EdDSA` unless `HS256` was asked for). */
-  readonly algorithm: TokenAlgorithm;
   /** Ed25519 public key that verifies this key's EdDSA tokens, base64url. */
   readonly publicKey: string;
   // Private fields do not show up in console.log or JSON.stringify.
-  readonly #keys: SigningKeys;
+  readonly #signingKey: KeyObject;
 
-  /**
-   * `algorithm` defaults to `EdDSA`. `HS256` signs the legacy format, which
-   * the platform accepts only during a transition period.
-   */
-  constructor(options: { apiSecret: string; algorithm?: TokenAlgorithm | undefined }) {
+  constructor(options: { apiSecret: string }) {
     const apiSecret = options?.apiSecret;
     this.keyId = keyIdFromSecret(apiSecret);
-    this.algorithm = checkAlgorithm(options?.algorithm);
-    const signingKey = deriveSigningKey(apiSecret);
-    this.#keys = { algorithm: this.algorithm, verifyKey: deriveVerifyKey(apiSecret), signingKey };
-    this.publicKey = String(createPublicKey(signingKey).export({ format: 'jwk' }).x);
+    this.#signingKey = deriveSigningKey(apiSecret);
+    this.publicKey = String(createPublicKey(this.#signingKey).export({ format: 'jwk' }).x);
   }
 
   /** Returns a signed connection token for one participant in one room. */
@@ -404,7 +390,7 @@ export class AccessToken {
     else ms = options.now * 1000;
     if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) throw new ValidationError('now', 'must be a Date or Unix seconds');
     const iat = Math.floor(ms / 1000);
-    return sign(this.keyId, this.#keys, {
+    return sign(this.keyId, this.#signingKey, {
       sub: options.identity,
       jti: options.jti ?? newUlid(Math.floor(ms)),
       iat,
@@ -426,18 +412,18 @@ export class AccessToken {
    * this is for callers that control `jti`, `iat`, `nbf` and `exp` themselves.
    */
   sign(claims: TokenClaimsInput): string {
-    return sign(this.keyId, this.#keys, claims);
+    return sign(this.keyId, this.#signingKey, claims);
   }
 }
 
 /** Mints one token: shorthand for `new AccessToken({ apiSecret }).mint(options)`. */
-export function createToken(apiSecret: string, options: MintOptions, signing?: { algorithm?: TokenAlgorithm | undefined }): string {
-  return new AccessToken({ apiSecret, algorithm: signing?.algorithm }).mint(options);
+export function createToken(apiSecret: string, options: MintOptions): string {
+  return new AccessToken({ apiSecret }).mint(options);
 }
 
 /** Signs fully specified claims: shorthand for `new AccessToken({ apiSecret }).sign(claims)`. */
-export function signClaims(apiSecret: string, claims: TokenClaimsInput, signing?: { algorithm?: TokenAlgorithm | undefined }): string {
-  return new AccessToken({ apiSecret, algorithm: signing?.algorithm }).sign(claims);
+export function signClaims(apiSecret: string, claims: TokenClaimsInput): string {
+  return new AccessToken({ apiSecret }).sign(claims);
 }
 
 function decodeSegment(segment: string): unknown {
