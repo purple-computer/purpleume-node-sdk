@@ -154,6 +154,11 @@ interface Call {
   safePost?: boolean;
   /** Public requests carry no Authorization header. */
   public?: boolean;
+  /**
+   * A DELETE whose end state is "it is not there": a 404 after a try that may
+   * have gone through (a 5xx, a network failure) means that try did it.
+   */
+  goneIsDone?: boolean;
   options?: RequestOptions | undefined;
 }
 
@@ -186,12 +191,16 @@ function since(value: Date | string | undefined): string | undefined {
 
 /** Follows `nextCursor` until the last page. */
 async function* paginate<T>(cursor: string | undefined, fetchPage: (cursor: string | undefined) => Promise<Page<T>>): AsyncGenerator<T, void, undefined> {
+  // Every cursor already followed: one that comes back (A, B, A) would go round for ever.
+  const seen = new Set<string>();
+  if (cursor) seen.add(cursor);
   for (;;) {
     const page = await fetchPage(cursor);
     yield* page.data;
-    // The second test guards against a cursor that does not advance.
-    if (page.nextCursor === null || page.nextCursor === undefined || page.nextCursor === '' || page.nextCursor === cursor) return;
-    cursor = page.nextCursor;
+    const next = page.nextCursor;
+    if (next === null || next === undefined || next === '' || seen.has(next)) return;
+    seen.add(next);
+    cursor = next;
   }
 }
 
@@ -251,7 +260,7 @@ export class RoomsApi {
 
   /** Disconnects every participant. The room can be re-created by joining again. */
   close(room: RoomName, params: RegionParams = {}, options?: RequestOptions): Promise<void> {
-    return this.#send({ method: 'DELETE', path: roomPath(room), query: { region: params.region }, options });
+    return this.#send({ method: 'DELETE', path: roomPath(room), query: { region: params.region }, goneIsDone: true, options });
   }
 
   /**
@@ -298,6 +307,9 @@ export class ParticipantsApi {
       method: 'DELETE',
       path: participantPath(room, identity),
       query: { region: params.region, ban: params.ban ? true : undefined },
+      // A 404 after an uncertain try means it did the kick, but not that a ban
+      // was written: with ban the 404 is reported as it is.
+      goneIsDone: !params.ban,
       options,
     });
   }
@@ -369,7 +381,7 @@ export class WebhooksApi {
   }
 
   delete(webhookId: string, options?: RequestOptions): Promise<void> {
-    return this.#send({ method: 'DELETE', path: `/v1/webhooks/${idSegment('webhookId', webhookId)}`, options });
+    return this.#send({ method: 'DELETE', path: `/v1/webhooks/${idSegment('webhookId', webhookId)}`, goneIsDone: true, options });
   }
 
   /**
@@ -623,6 +635,8 @@ export class PurpleumeClient {
     const maxRetries = call.options?.maxRetries === undefined ? this.#maxRetries : checkMaxRetries(call.options.maxRetries);
     const repeatable = call.method !== 'POST' || call.safePost === true;
 
+    // An earlier try may have been applied: it ended in a 5xx or without a response.
+    let uncertain = false;
     for (let attempt = 0; ; attempt++) {
       const last = attempt >= maxRetries;
       let res: { status: number; headers: Headers; text: string | undefined };
@@ -630,11 +644,13 @@ export class PurpleumeClient {
         res = await this.#attempt(call, url, payload, timeoutMs, signal);
       } catch (err) {
         if (err instanceof ConnectionError && err.code !== 'aborted' && !last && repeatable) {
+          uncertain = true;
           await sleep(backoff(attempt), signal);
           continue;
         }
         throw err;
       }
+      if (res.status === 404 && uncertain && call.goneIsDone) return undefined as T;
       if (res.text === undefined) {
         // Not retried: the same request would get the same answer.
         throw invalidResponse(res.status, res.headers, `The response of ${call.method} ${call.path} is larger than ${MAX_RESPONSE_BYTES} bytes.`);
@@ -654,6 +670,7 @@ export class PurpleumeClient {
         // Not processed, so any method may be repeated.
         wait = error.retryAfter !== undefined && error.retryAfter > 0 ? error.retryAfter * 1000 : backoff(attempt);
       } else if (res.status >= 500 && repeatable) {
+        uncertain = true;
         wait = Math.max(backoff(attempt), (error.retryAfter ?? 0) * 1000);
       } else {
         throw error;

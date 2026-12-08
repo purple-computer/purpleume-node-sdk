@@ -20,7 +20,7 @@ mobile app; those use the client SDKs with a token minted here.
 npm install @purpleume/server
 ```
 
-Preview release (`0.1.0-beta.1`) during beta testing: the API can still change between preview versions.
+Preview release (`0.1.0-beta.2`) during beta testing: the API can still change between preview versions.
 The first published version already supports the region `global` (the default for locally signed tokens).
 
 ```ts
@@ -261,6 +261,8 @@ Event types and their `data`:
 | `track.published`, `track.unpublished` | `TrackEventData` |
 | `moderation.flagged` | `ModerationFlaggedData` |
 | `moderation.unavailable`, `moderation.recovered` | `ModerationAvailabilityData` |
+| `moderation.paused` | `ModerationPausedData` (`reason` `quota` / `review`, `room` and `resumesAt` may be null; no video is analysed; it keeps flowing with fail mode `open`) |
+| `moderation.resumed` | `ModerationResumedData` |
 | `usage.free_tier_threshold` | `FreeTierThresholdData` (`meter`, `percent`, `used`, `included`, and the billing period `periodStart` / `periodEnd`; `event.region` is `null`) |
 | `webhook.test` | `WebhookTestData` |
 
@@ -312,6 +314,11 @@ What is retried automatically (at most `maxRetries` times, default 2):
 **not** repeated after a `5xx` or a network error, because the first attempt may have taken
 effect (a second endpoint, a second rotation that discards the first new secret, a duplicate
 delivery). After such an error, look before trying again (`webhooks.list()`, `listDeliveries`).
+
+`rooms.close`, `participants.remove` (without `ban`) and `webhooks.delete` resolve normally when a
+retry gets `404` after a `5xx` or a network error: the first attempt did the work. A `404` at the
+first attempt, or after a kick with `ban: true` (the ban may not have been written), is thrown as
+`not_found`.
 
 Cancel a call, including its waits, with an `AbortSignal`:
 

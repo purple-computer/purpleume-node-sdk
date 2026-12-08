@@ -12,6 +12,8 @@ import type {
   ModerationAvailabilityData,
   ModerationFlaggedData,
   ModerationIncident,
+  ModerationPausedData,
+  ModerationResumedData,
   ModerationSettings,
   Page,
   Participant,
@@ -58,6 +60,13 @@ function describeEvent(event: Event): string {
     case 'moderation.recovered':
       expectTypeOf(event.data).toEqualTypeOf<ModerationAvailabilityData>();
       return event.data.failMode;
+    case 'moderation.paused':
+      expectTypeOf(event.data).toEqualTypeOf<ModerationPausedData>();
+      expectTypeOf(event.data.resumesAt).toEqualTypeOf<string | null>();
+      return `${event.data.account}:${event.data.reason}:${event.data.room?.sid ?? ''}`;
+    case 'moderation.resumed':
+      expectTypeOf(event.data).toEqualTypeOf<ModerationResumedData>();
+      return event.data.reason;
     case 'usage.free_tier_threshold':
       expectTypeOf(event.data).toEqualTypeOf<FreeTierThresholdData>();
       return `${event.data.meter}:${event.data.percent}:${event.data.periodEnd}`;
@@ -105,6 +114,9 @@ describe('types', () => {
       ['participant.left', { room: { name: 'r', sid: 's' }, participant: { sid: 'pa_1', identity: 'user-42' }, reason: 'kicked' }, 'user-42'],
       ['track.published', { room: {}, participant: {}, track: { sid: 'tr_1', kind: 'video', source: 'camera' } }, 'camera'],
       ['moderation.recovered', { failMode: 'open' }, 'open'],
+      ['moderation.paused', { account: 'acct_1', reason: 'quota', room: { name: 'r', sid: 'rm_1' }, resumesAt: '2027-01-07T00:00:00Z', usedMinutes: 60, limitMinutes: 60 }, 'acct_1:quota:rm_1'],
+      ['moderation.paused', { account: 'acct_1', reason: 'a_reason_from_the_future', room: null, resumesAt: null }, 'acct_1:a_reason_from_the_future:'],
+      ['moderation.resumed', { account: 'acct_1', reason: 'review', room: null }, 'review'],
       ['usage.free_tier_threshold', { meter: 'participant_minutes', percent: 80, used: 8, included: 10, periodStart: '2026-10-31T09:30:00Z', periodEnd: '2026-11-30T09:30:00Z' }, 'participant_minutes:80:2026-11-30T09:30:00Z'],
       ['webhook.test', { message: 'hi' }, 'hi'],
       ['recording.finished', {}, 'unknown'],

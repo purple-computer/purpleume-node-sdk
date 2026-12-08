@@ -492,6 +492,18 @@ describe('pagination', () => {
     expect(stub.requests).toHaveLength(2);
   });
 
+  it('ends when a cursor comes back (A, B, A) instead of going round for ever', async () => {
+    const { stub, client } = await setup([
+      { status: 200, body: { data: [room('a')], nextCursor: 'A' } },
+      { status: 200, body: { data: [room('b')], nextCursor: 'B' } },
+      { status: 200, body: { data: [room('c')], nextCursor: 'A' } },
+    ]);
+    let n = 0;
+    for await (const _ of client.rooms.listAll()) n++;
+    expect(n).toBe(3);
+    expect(stub.requests).toHaveLength(3);
+  });
+
   it('pages deliveries and incidents the same way', async () => {
     const a = await setup([
       { status: 200, body: { data: [DELIVERY], nextCursor: 'd2' } },
@@ -735,6 +747,45 @@ describe('retries', () => {
       expect(t.waits()).toEqual(requests === 3 ? [500, 1000] : []);
     });
   }
+
+  // the first try may have been applied before the 5xx; the 404 of the next one is that success.
+  const notFound: Reply = { status: 404, body: errorBody('not_found', 'Not found.') };
+  const goneIsDone: Array<[string, (c: PurpleumeClient) => Promise<unknown>]> = [
+    ['close a room', (c) => c.rooms.close('standup')],
+    ['remove a participant', (c) => c.participants.remove('standup', 'u')],
+    ['delete a webhook endpoint', (c) => c.webhooks.delete('wh_1')],
+  ];
+  for (const [name, run] of goneIsDone) {
+    it(`a 404 after a 5xx: ${name} succeeds; a 404 at once is still an error`, async () => {
+      const t = fakeTimers();
+      const { stub, client } = await setup([down, notFound], slow);
+      expect(await t.drive(run(client))).toBeUndefined();
+      expect(stub.requests).toHaveLength(2);
+      const first = await setup([notFound], slow);
+      expect(((await rejection(t.drive(run(first.client)))) as ApiError).code).toBe('not_found');
+    });
+  }
+
+  it('a 404 after a 429, or after a 5xx of a kick with a ban, is still an error', async () => {
+    const t = fakeTimers();
+    const limited = await setup([{ status: 429, body: errorBody('rate_limited', 'x') }, notFound], slow);
+    expect(((await rejection(t.drive(limited.client.rooms.close('standup')))) as ApiError).code).toBe('not_found');
+    const ban = await setup([down, notFound], slow);
+    expect(((await rejection(t.drive(ban.client.participants.remove('standup', 'u', { ban: true })))) as ApiError).code).toBe('not_found');
+  });
+
+  it('a 404 after a network error: closing a room succeeds', async () => {
+    const t = fakeTimers();
+    const { stub } = await setup([notFound], slow);
+    let attempts = 0;
+    const flaky: typeof fetch = (input, init) => {
+      attempts++;
+      return attempts === 1 ? Promise.reject(new TypeError('fetch failed')) : fetch(input, init);
+    };
+    const client = new PurpleumeClient({ apiSecret: API_SECRET, baseUrl: stub.url, fetch: flaky, ...slow });
+    expect(await t.drive(client.rooms.close('standup'))).toBeUndefined();
+    expect(attempts).toBe(2);
+  });
 
   it('recovers after 500 and 502', async () => {
     const t = fakeTimers();

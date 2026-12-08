@@ -68,6 +68,11 @@ export interface RegionEdge {
   rtcUrl: string;
   /** Endpoint for round-trip-time measurement. */
   pingUrl: string;
+  /**
+   * Location of the edge (`"nrt"`). The participants of a room take the same
+   * edge of a location. Absent from older servers.
+   */
+  pop?: string;
 }
 
 /**
@@ -242,6 +247,8 @@ export const EVENT_TYPES = [
   'moderation.flagged',
   'moderation.unavailable',
   'moderation.recovered',
+  'moderation.paused',
+  'moderation.resumed',
   'usage.free_tier_threshold',
   'webhook.test',
 ] as const;
@@ -400,7 +407,9 @@ export type ParticipantLeftReason =
   | 'moderation'
   | 'server_restart'
   /** The account is on the Free plan and its free allowance is used up (the room was closed). */
-  | 'free_allowance_exhausted';
+  | 'free_allowance_exhausted'
+  /** The account is on the Pro or Business plan and stayed at its spending limit (the room was closed). */
+  | 'spending_limit';
 
 export interface ParticipantEventData {
   room: { name: string; sid: string };
@@ -447,6 +456,36 @@ export interface ModerationAvailabilityData {
   affectedRooms?: number;
 }
 
+/**
+ * `moderation.paused`: the account's moderation stopped. No video is analysed; with fail mode
+ * `open` it keeps flowing, with `closed` the server holds it back.
+ */
+export interface ModerationPausedData {
+  account: string;
+  /**
+   * `quota`: a Free account has used the billing period's free moderation minutes or its free
+   * allowance. `review`: its sign-up is being reviewed. Newer servers may send other reasons.
+   */
+  reason: 'quota' | 'review' | (string & {});
+  /** The room the pause was noticed in; null for the account as a whole (a pause covers every room). */
+  room: { name: string; sid: string } | null;
+  /** When moderation resumes by itself (RFC 3339, UTC); null when not known. */
+  resumesAt: string | null;
+  /** Moderation minutes used, when the reason is a limit of minutes. */
+  usedMinutes?: number;
+  /** The monthly limit of moderation minutes, when the reason is a limit of minutes. */
+  limitMinutes?: number;
+}
+
+/** `moderation.resumed`: the account's moderation runs again. */
+export interface ModerationResumedData {
+  account: string;
+  /** The reason of the pause that ended. */
+  reason: 'quota' | 'review' | (string & {});
+  /** Null for the account as a whole. */
+  room: { name: string; sid: string } | null;
+}
+
 export interface FreeTierThresholdData {
   /**
    * `free_allowance`: the free tier, an amount (`used` and `included` in micro-dollars).
@@ -482,6 +521,8 @@ export interface EventDataMap {
   'moderation.flagged': ModerationFlaggedData;
   'moderation.unavailable': ModerationAvailabilityData;
   'moderation.recovered': ModerationAvailabilityData;
+  'moderation.paused': ModerationPausedData;
+  'moderation.resumed': ModerationResumedData;
   'usage.free_tier_threshold': FreeTierThresholdData;
   'webhook.test': WebhookTestData;
 }
@@ -519,6 +560,8 @@ export type TrackUnpublishedEvent = EventOf<'track.unpublished'>;
 export type ModerationFlaggedEvent = EventOf<'moderation.flagged'>;
 export type ModerationUnavailableEvent = EventOf<'moderation.unavailable'>;
 export type ModerationRecoveredEvent = EventOf<'moderation.recovered'>;
+export type ModerationPausedEvent = EventOf<'moderation.paused'>;
+export type ModerationResumedEvent = EventOf<'moderation.resumed'>;
 export type FreeTierThresholdEvent = EventOf<'usage.free_tier_threshold'>;
 export type WebhookTestEvent = EventOf<'webhook.test'>;
 
