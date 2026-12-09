@@ -174,6 +174,20 @@ export interface SendMessageRequest {
   to?: readonly Identity[] | undefined;
 }
 
+/**
+ * Minutes by meter id in a {@link UsageReport}. The ids of today are listed;
+ * a meter added later appears under its own id.
+ */
+export type UsageMeters = Partial<Record<
+  | 'participant_minutes'
+  | 'participant_minutes_1080p'
+  | 'participant_minutes_2160p'
+  | 'participant_minutes_audio'
+  | 'moderation_minutes'
+  | 'moderation_fixed_minutes',
+  number
+>> & Record<string, number>;
+
 export interface UsageReport {
   from: string;
   to: string;
@@ -183,10 +197,28 @@ export interface UsageReport {
     period: string;
     participantMinutes: number;
     moderationMinutes: number;
+    /**
+     * The minutes by meter, for the room classes and moderation modes
+     * (`participant_minutes`, `participant_minutes_1080p`,
+     * `participant_minutes_2160p`, `participant_minutes_audio`,
+     * `moderation_minutes`, `moderation_fixed_minutes`). Meters without
+     * minutes are absent. They add up to `participantMinutes` and
+     * `moderationMinutes`.
+     */
+    meters?: UsageMeters;
   }>;
   totals: {
     participantMinutes: number;
     moderationMinutes: number;
+    /**
+     * The minutes by meter, for the room classes and moderation modes
+     * (`participant_minutes`, `participant_minutes_1080p`,
+     * `participant_minutes_2160p`, `participant_minutes_audio`,
+     * `moderation_minutes`, `moderation_fixed_minutes`). Meters without
+     * minutes are absent. They add up to `participantMinutes` and
+     * `moderationMinutes`.
+     */
+    meters?: UsageMeters;
   };
   /**
    * The free tier of the account in its current billing period (the Stripe

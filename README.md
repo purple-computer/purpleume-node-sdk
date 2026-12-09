@@ -20,7 +20,7 @@ mobile app; those use the client SDKs with a token minted here.
 npm install @purpleume/server
 ```
 
-Preview release (`0.1.0-beta.2`) during beta testing: the API can still change between preview versions.
+Preview release (`0.1.0-beta.3`) during beta testing: the API can still change between preview versions.
 The first published version already supports the region `global` (the default for locally signed tokens).
 
 ```ts

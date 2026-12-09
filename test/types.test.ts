@@ -175,4 +175,11 @@ describe('types', () => {
     };
     void check;
   });
+
+  it('reads the minutes of a usage report by meter', () => {
+    const read = (u: UsageReport): number =>
+      (u.totals.meters?.participant_minutes_audio ?? 0) + (u.data[0]?.meters?.['some_new_meter'] ?? 0);
+    expectTypeOf(read).returns.toEqualTypeOf<number>();
+    expectTypeOf<NonNullable<UsageReport['totals']['meters']>['moderation_fixed_minutes']>().toEqualTypeOf<number | undefined>();
+  });
 });
